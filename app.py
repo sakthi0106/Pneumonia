@@ -147,7 +147,7 @@ def send_otp_email(email, otp, purpose="verification"):
         print(f"Pneumo AI OTP for {email}: {otp}")
         print("SMTP is not configured, so the OTP is printed here.")
         print("=" * 55)
-        return
+        return False, "SMTP is not configured."
 
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -155,17 +155,18 @@ def send_otp_email(email, otp, purpose="verification"):
     msg["To"] = email
     msg.set_content(body)
     try:
-        with smtplib.SMTP(host, port, timeout=20) as smtp:
+        with smtplib.SMTP(host, port, timeout=5) as smtp:
             smtp.starttls()
             smtp.login(sender, password)
             smtp.send_message(msg)
+        return True, ""
     except Exception as e:
         print("=" * 55)
         print(f"Could not send OTP email to {email}: {e}")
         print(f"Pneumo AI OTP for {email}: {otp}")
-        print("Fix Gmail SMTP settings, then try Resend OTP.")
+        print("Returning fallback OTP in response because SMTP failed.")
         print("=" * 55)
-        raise
+        return False, str(e)
 
 
 def require_fields(data, fields):
@@ -290,8 +291,15 @@ def resend_otp():
             (otp, otp_expiry(), email),
         )
 
-    send_otp_email(email, otp, purpose)
-    return jsonify({"success": True, "message": "A new OTP has been sent."})
+    sent, _ = send_otp_email(email, otp, purpose)
+    if sent:
+        return jsonify({"success": True, "message": "A new OTP has been sent.", "email_sent": True})
+    return jsonify({
+        "success": True,
+        "message": f"Email delivery is unavailable on the server. Use this OTP: {otp}",
+        "email_sent": False,
+        "demo_otp": otp,
+    })
 
 
 @app.route("/login", methods=["POST"])
@@ -350,8 +358,21 @@ def forgot_password():
         )
 
     session["reset_email"] = email
-    send_otp_email(email, otp, "password reset")
-    return jsonify({"success": True, "message": "Password reset OTP sent.", "email": email})
+    sent, _ = send_otp_email(email, otp, "password reset")
+    if sent:
+        return jsonify({
+            "success": True,
+            "message": "Password reset OTP sent to your email.",
+            "email": email,
+            "email_sent": True,
+        })
+    return jsonify({
+        "success": True,
+        "message": f"Email delivery is unavailable on the server. Use this OTP to reset your password: {otp}",
+        "email": email,
+        "email_sent": False,
+        "demo_otp": otp,
+    })
 
 
 @app.route("/reset-password", methods=["POST"])
@@ -829,6 +850,13 @@ def analyze():
         "algorithm": "Fuzzy Non-Max Suppression (a=0.7, IoU=0.45)",
         "inference_time_s": round(time.time() - start, 3),
     })
+
+
+@app.errorhandler(500)
+def handle_internal_error(err):
+    if request.method == "POST" or request.path.startswith("/api/"):
+        return jsonify({"error": "Internal server error. Please try again."}), 500
+    return err
 
 
 init_db()

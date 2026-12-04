@@ -1665,7 +1665,7 @@ async function parseJsonResponse(res) {
     return text ? JSON.parse(text) : {};
   } catch (err) {
     const pageHint = text.trim().startsWith('<')
-      ? 'Server returned an HTML page. Make sure Flask is running and open http://127.0.0.1:5000, not the HTML file directly.'
+      ? `Server returned an HTML error page (HTTP ${res.status}). Please try again or check the backend service.`
       : 'Server returned a non-JSON response.';
     throw new Error(pageHint);
   }
@@ -1724,12 +1724,20 @@ async function submitSignup() {
   };
   try {
     const data = await postJson('/signup', payload);
-    otpPurpose = 'signup';
-    document.getElementById('otpEmail').value = data.email;
-    document.getElementById('otpCode').value = '';
-    document.getElementById('otpSubtitle').textContent = 'Enter the OTP sent to ' + data.email;
-    showAuthPage('otpPage');
-    showAlert('otpAlert', data.message, 'success');
+    if (data.requires_otp) {
+      otpPurpose = 'signup';
+      document.getElementById('otpEmail').value = data.email;
+      document.getElementById('otpCode').value = '';
+      document.getElementById('otpSubtitle').textContent = 'Enter the OTP sent to ' + data.email;
+      showAuthPage('otpPage');
+      showAlert('otpAlert', data.message, 'success');
+    } else {
+      setLoginRole(authSignupRole);
+      document.getElementById('loginEmail').value = data.email || payload.email;
+      document.getElementById('loginPassword').value = '';
+      showAuthPage('loginPage');
+      showAlert('loginAlert', data.message || 'Account created successfully. Please sign in.', 'success');
+    }
   } catch (err) {
     showAlert('signupAlert', err.message);
   }
@@ -1758,7 +1766,10 @@ async function resendOtp() {
   const email = document.getElementById('otpEmail').value.trim();
   try {
     const data = await postJson('/resend-otp', { email, purpose: otpPurpose });
-    showAlert('otpAlert', data.message + ' Check the Flask terminal if SMTP is not configured.', 'success');
+    if (data.demo_otp) {
+      document.getElementById('otpSubtitle').textContent = 'Enter the 6 digit OTP shown below for ' + email;
+    }
+    showAlert('otpAlert', data.message, 'success');
   } catch (err) {
     showAlert('otpAlert', err.message);
   }
@@ -1773,9 +1784,11 @@ async function submitForgot() {
     otpPurpose = 'reset';
     document.getElementById('otpEmail').value = data.email;
     document.getElementById('otpCode').value = '';
-    document.getElementById('otpSubtitle').textContent = 'Enter the reset OTP sent to ' + data.email;
+    document.getElementById('otpSubtitle').textContent = data.demo_otp
+      ? 'Enter the reset OTP shown below for ' + data.email
+      : 'Enter the reset OTP sent to ' + data.email;
     showAuthPage('otpPage');
-    showAlert('otpAlert', data.message + ' Check the Flask terminal if email is not configured.', 'success');
+    showAlert('otpAlert', data.message, 'success');
   } catch (err) {
     showAlert('forgotAlert', err.message);
   }
@@ -1797,11 +1810,15 @@ async function submitReset() {
 }
 
 async function doLogout() {
-   await fetch(apiUrl('/logout'), {
-  method: 'POST',
-  credentials: 'include'
-});
-  resetApp();
+  try {
+    await fetch(apiUrl('/logout'), {
+      method: 'POST',
+      credentials: 'include'
+    });
+  } finally {
+    resetApp();
+    showAuthPage('loginPage');
+  }
 }
 </script>
 </body>
