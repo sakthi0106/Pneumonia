@@ -1360,7 +1360,10 @@ async function callGeminiAPI(userMsg) {
         throw new Error(data.error || 'Unable to connect to PneumoBot.');
     }
 
-    return data.reply;
+    return {
+        reply: data.reply || 'I could not generate a response. Please try again.',
+        provider: data.provider || 'unknown'
+    };
 }
 
 function getFallbackReply(msg) {
@@ -1645,18 +1648,15 @@ async function postJson(url, payload) {
         body: JSON.stringify(payload)
     });
 
-    return await parseJsonResponse(response);
-}
+    const data = await parseJsonResponse(response);
 
-  const data = await parseJsonResponse(res);
+    if (!response.ok) {
+        const err = new Error(data.error || 'Request failed.');
+        err.data = data;
+        throw err;
+    }
 
-  if (!res.ok) {
-    const err = new Error(data.error || 'Request failed.');
-    err.data = data;
-    throw err;
-  }
-
-  return data;
+    return data;
 }
 
 async function parseJsonResponse(res) {
