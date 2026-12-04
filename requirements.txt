@@ -2,3 +2,4 @@ Flask
 Flask-Cors
 Pillow
 gunicorn
+pg8000

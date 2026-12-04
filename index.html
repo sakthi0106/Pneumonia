@@ -4,6 +4,8 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>Pneumo AI – Advanced Pneumonia Detection</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet"/>
 <style>
 /* ─── RESET & BASE ─── */
@@ -1005,24 +1007,25 @@ async function runAnalysis() {
   const items = steps.querySelectorAll('.step-item');
   items.forEach(i => { i.classList.remove('active','done'); });
 
+  const analyzePromise = analyzeImage(selectedImageFile);
+
   for (let i = 0; i < items.length; i++) {
     items[i].classList.add('active');
-    await sleep(550);
+    await sleep(150);
     items[i].classList.remove('active');
     items[i].classList.add('done');
     items[i].querySelector('.step-dot').textContent = '';
   }
 
-  await sleep(300);
-  steps.classList.remove('show');
-
   try {
-    const result = await analyzeImage(selectedImageFile);
+    const result = await analyzePromise;
+    steps.classList.remove('show');
     analysisData = result;
     showResult(result);
     saveRecentAnalysis(result);
 
   } catch (err) {
+    steps.classList.remove('show');
     const message = err.message || 'Analysis failed. Please try again.';
     alert(message);
     document.getElementById('anotherImageBtn').classList.remove('hidden');
@@ -1045,7 +1048,7 @@ async function analyzeImage(file) {
   const form = new FormData();
   form.append('image', file);
 
-const response = await fetch(apiUrl('/api/analyze'), {
+const response = await fetchWithTimeout(apiUrl('/api/analyze'), {
   method: 'POST',
   credentials: 'include',
   body: form
@@ -1341,7 +1344,7 @@ async function sendChat() {
 async function callGeminiAPI(userMsg) {
     const previousMessages = chatHistory.slice(0, -1).slice(-6);
 
-    const response = await fetch(apiUrl('/api/chat'), {
+    const response = await fetchWithTimeout(apiUrl('/api/chat'), {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -1457,6 +1460,8 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('rememberMe').checked = true;
   }
   renderRecentAnalyses();
+  // Pre-warm Render backend while the user interacts with the page
+  fetch(apiUrl('/api/health'), { credentials: 'include' }).catch(() => {});
 });
 
 function authHeader() {
@@ -1557,7 +1562,7 @@ function buildAuthScreens() {
           <div class="auth-alert" id="otpAlert"></div>
           <div class="form-row"><label class="form-label">Email</label><input class="form-input" id="otpEmail"/></div>
           <div class="form-row"><label class="form-label">OTP Code</label><input class="form-input" id="otpCode" maxlength="6" placeholder="6 digit OTP"/></div>
-          <button class="btn-login patient" onclick="submitOtp()">Verify OTP</button>
+          <button class="btn-login patient" id="otpBtn" onclick="submitOtp()">Verify OTP</button>
           <div class="auth-actions"><button class="link-button" onclick="resendOtp()">Resend OTP</button><button class="link-button" onclick="showAuthPage('loginPage')">Back to sign in</button></div>
         </div>
       </div>${authFooter()}
@@ -1569,7 +1574,7 @@ function buildAuthScreens() {
         <div class="auth-card">
           <div class="auth-alert" id="forgotAlert"></div>
           <div class="form-row"><label class="form-label">Email Address</label><input class="form-input" type="email" id="forgotEmail" placeholder="Enter your registered email"/></div>
-          <button class="btn-login patient" onclick="submitForgot()">Send OTP</button>
+          <button class="btn-login patient" id="forgotBtn" onclick="submitForgot()">Send OTP</button>
           <div class="auth-actions"><button class="link-button" onclick="showAuthPage('loginPage')">Back to sign in</button></div>
         </div>
       </div>${authFooter()}
@@ -1583,7 +1588,7 @@ function buildAuthScreens() {
           <div class="form-row"><label class="form-label">Email</label><input class="form-input" id="resetEmail"/></div>
           <div class="form-row"><label class="form-label">New Password</label><div class="input-wrap"><input class="form-input has-toggle" type="password" id="resetPassword"/><button class="password-toggle" onclick="togglePassword('resetPassword', this)">Show</button></div></div>
           <div class="form-row"><label class="form-label">Confirm Password</label><div class="input-wrap"><input class="form-input has-toggle" type="password" id="resetConfirm"/><button class="password-toggle" onclick="togglePassword('resetConfirm', this)">Show</button></div></div>
-          <button class="btn-login patient" onclick="submitReset()">Reset Password</button>
+          <button class="btn-login patient" id="resetBtn" onclick="submitReset()">Reset Password</button>
         </div>
       </div>${authFooter()}
     </div>`);
@@ -1638,8 +1643,43 @@ function clearAlert(id) {
   el.className = 'auth-alert';
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 70000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('Server took too long to respond (waking up from sleep). Please try again.');
+    }
+    throw new Error('Unable to reach the server. Please check your connection and try again.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function withButtonLoading(btnId, loadingText, fn) {
+  const btn = document.getElementById(btnId);
+  if (!btn || btn.disabled) return;
+  const originalText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = loadingText;
+  const wakeTimer = setTimeout(() => {
+    if (btn.disabled) {
+      btn.textContent = 'Waking server, please wait...';
+    }
+  }, 3500);
+  try {
+    return await fn();
+  } finally {
+    clearTimeout(wakeTimer);
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
+}
+
 async function postJson(url, payload) {
-    const response = await fetch(apiUrl(url), {
+    const response = await fetchWithTimeout(apiUrl(url), {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -1675,34 +1715,41 @@ async function doLogin() {
   clearAlert('loginAlert');
   const email = document.getElementById('loginEmail').value.trim();
   const password = document.getElementById('loginPassword').value;
-  try {
-    const data = await postJson('/login', { role: authLoginRole, email, password });
-    currentRole = data.user.role;
-    currentUser = data.user.full_name;
-    if (document.getElementById('rememberMe').checked) {
-      localStorage.setItem('pneumoEmail', email);
-      localStorage.setItem('pneumoRole', authLoginRole);
-    } else {
-      localStorage.removeItem('pneumoEmail');
-    }
-    document.getElementById('navUser').textContent = currentRole === 'doctor' ? 'Dr. ' + currentUser : currentUser;
-    const badge = document.getElementById('navBadge');
-    badge.textContent = currentRole === 'doctor' ? '🩺 Doctor' : '👤 Patient';
-    badge.className = 'nav-badge ' + currentRole;
-    showAuthPage('appPage');
-    renderRecentAnalyses();
-  } catch (err) {
-    if (err.data?.email && err.message.toLowerCase().includes('not verified')) {
-      otpPurpose = 'signup';
-      document.getElementById('otpEmail').value = err.data.email;
-      document.getElementById('otpCode').value = '';
-      document.getElementById('otpSubtitle').textContent = 'Enter the OTP sent to ' + err.data.email;
-      showAuthPage('otpPage');
-      showAlert('otpAlert', err.message, 'error');
-      return;
-    }
-    showAlert('loginAlert', err.message);
+  if (!email || !password) {
+    showAlert('loginAlert', 'Please enter your email and password.');
+    return;
   }
+  await withButtonLoading('loginBtn', 'Signing in...', async () => {
+    try {
+      const data = await postJson('/login', { role: authLoginRole, email, password });
+      currentRole = data.user.role;
+      currentUser = data.user.full_name;
+      if (document.getElementById('rememberMe').checked) {
+        localStorage.setItem('pneumoEmail', email);
+        localStorage.setItem('pneumoRole', authLoginRole);
+      } else {
+        localStorage.removeItem('pneumoEmail');
+        localStorage.removeItem('pneumoRole');
+      }
+      document.getElementById('navUser').textContent = currentRole === 'doctor' ? 'Dr. ' + currentUser : currentUser;
+      const badge = document.getElementById('navBadge');
+      badge.textContent = currentRole === 'doctor' ? '🩺 Doctor' : '👤 Patient';
+      badge.className = 'nav-badge ' + currentRole;
+      showAuthPage('appPage');
+      renderRecentAnalyses();
+    } catch (err) {
+      if (err.data?.email && err.message.toLowerCase().includes('not verified')) {
+        otpPurpose = 'signup';
+        document.getElementById('otpEmail').value = err.data.email;
+        document.getElementById('otpCode').value = '';
+        document.getElementById('otpSubtitle').textContent = 'Enter the OTP sent to ' + err.data.email;
+        showAuthPage('otpPage');
+        showAlert('otpAlert', err.message, 'error');
+        return;
+      }
+      showAlert('loginAlert', err.message);
+    }
+  });
 }
 
 async function submitSignup() {
@@ -1722,44 +1769,48 @@ async function submitSignup() {
     password: document.getElementById('suPassword').value,
     confirm_password: document.getElementById('suConfirm').value
   };
-  try {
-    const data = await postJson('/signup', payload);
-    if (data.requires_otp) {
-      otpPurpose = 'signup';
-      document.getElementById('otpEmail').value = data.email;
-      document.getElementById('otpCode').value = '';
-      document.getElementById('otpSubtitle').textContent = 'Enter the OTP sent to ' + data.email;
-      showAuthPage('otpPage');
-      showAlert('otpAlert', data.message, 'success');
-    } else {
-      setLoginRole(authSignupRole);
-      document.getElementById('loginEmail').value = data.email || payload.email;
-      document.getElementById('loginPassword').value = '';
-      showAuthPage('loginPage');
-      showAlert('loginAlert', data.message || 'Account created successfully. Please sign in.', 'success');
+  await withButtonLoading('signupBtn', 'Creating account...', async () => {
+    try {
+      const data = await postJson('/signup', payload);
+      if (data.requires_otp) {
+        otpPurpose = 'signup';
+        document.getElementById('otpEmail').value = data.email;
+        document.getElementById('otpCode').value = '';
+        document.getElementById('otpSubtitle').textContent = 'Enter the OTP sent to ' + data.email;
+        showAuthPage('otpPage');
+        showAlert('otpAlert', data.message, 'success');
+      } else {
+        setLoginRole(authSignupRole);
+        document.getElementById('loginEmail').value = data.email || payload.email;
+        document.getElementById('loginPassword').value = '';
+        showAuthPage('loginPage');
+        showAlert('loginAlert', data.message || 'Account created successfully. Please sign in.', 'success');
+      }
+    } catch (err) {
+      showAlert('signupAlert', err.message);
     }
-  } catch (err) {
-    showAlert('signupAlert', err.message);
-  }
+  });
 }
 
 async function submitOtp() {
   clearAlert('otpAlert');
   const email = document.getElementById('otpEmail').value.trim();
   const otp = document.getElementById('otpCode').value.trim();
-  try {
-    const data = await postJson('/verify-otp', { email, otp, purpose: otpPurpose });
-    if (otpPurpose === 'reset') {
-      document.getElementById('resetEmail').value = email;
-      showAuthPage('resetPage');
-      showAlert('resetAlert', data.message, 'success');
-    } else {
-      showAuthPage('loginPage');
-      showAlert('loginAlert', data.message, 'success');
+  await withButtonLoading('otpBtn', 'Verifying...', async () => {
+    try {
+      const data = await postJson('/verify-otp', { email, otp, purpose: otpPurpose });
+      if (otpPurpose === 'reset') {
+        document.getElementById('resetEmail').value = email;
+        showAuthPage('resetPage');
+        showAlert('resetAlert', data.message, 'success');
+      } else {
+        showAuthPage('loginPage');
+        showAlert('loginAlert', data.message, 'success');
+      }
+    } catch (err) {
+      showAlert('otpAlert', err.message);
     }
-  } catch (err) {
-    showAlert('otpAlert', err.message);
-  }
+  });
 }
 
 async function resendOtp() {
@@ -1778,35 +1829,44 @@ async function resendOtp() {
 async function submitForgot() {
   clearAlert('forgotAlert');
   const email = document.getElementById('forgotEmail').value.trim();
-  try {
-    const data = await postJson('/forgot-password', { email });
-    pendingOtpEmail = data.email;
-    otpPurpose = 'reset';
-    document.getElementById('otpEmail').value = data.email;
-    document.getElementById('otpCode').value = '';
-    document.getElementById('otpSubtitle').textContent = data.demo_otp
-      ? 'Enter the reset OTP shown below for ' + data.email
-      : 'Enter the reset OTP sent to ' + data.email;
-    showAuthPage('otpPage');
-    showAlert('otpAlert', data.message, 'success');
-  } catch (err) {
-    showAlert('forgotAlert', err.message);
-  }
+  await withButtonLoading('forgotBtn', 'Sending OTP...', async () => {
+    try {
+      const data = await postJson('/forgot-password', { email });
+      pendingOtpEmail = data.email;
+      otpPurpose = 'reset';
+      document.getElementById('otpEmail').value = data.email;
+      document.getElementById('otpCode').value = '';
+      document.getElementById('otpSubtitle').textContent = data.demo_otp
+        ? 'Enter the reset OTP shown below for ' + data.email
+        : 'Enter the reset OTP sent to ' + data.email;
+      showAuthPage('otpPage');
+      showAlert('otpAlert', data.message, 'success');
+    } catch (err) {
+      showAlert('forgotAlert', err.message);
+    }
+  });
 }
 
 async function submitReset() {
   clearAlert('resetAlert');
-  try {
-    const data = await postJson('/reset-password', {
-      email: document.getElementById('resetEmail').value.trim(),
-      password: document.getElementById('resetPassword').value,
-      confirm_password: document.getElementById('resetConfirm').value
-    });
-    showAuthPage('loginPage');
-    showAlert('loginAlert', data.message, 'success');
-  } catch (err) {
-    showAlert('resetAlert', err.message);
-  }
+  const resetEmail = document.getElementById('resetEmail').value.trim();
+  await withButtonLoading('resetBtn', 'Resetting password...', async () => {
+    try {
+      const data = await postJson('/reset-password', {
+        email: resetEmail,
+        password: document.getElementById('resetPassword').value,
+        confirm_password: document.getElementById('resetConfirm').value
+      });
+      document.getElementById('resetPassword').value = '';
+      document.getElementById('resetConfirm').value = '';
+      document.getElementById('loginEmail').value = resetEmail;
+      document.getElementById('loginPassword').value = '';
+      showAuthPage('loginPage');
+      showAlert('loginAlert', data.message, 'success');
+    } catch (err) {
+      showAlert('resetAlert', err.message);
+    }
+  });
 }
 
 async function doLogout() {

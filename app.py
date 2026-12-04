@@ -15,10 +15,18 @@ import random
 import json
 import sqlite3
 import smtplib
+import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from email.message import EmailMessage
 from datetime import datetime, timedelta
+
+try:
+    import pg8000.dbapi as pg_dbapi
+except ImportError:
+    pg_dbapi = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = BASE_DIR
@@ -64,18 +72,102 @@ ALLOWED = {"jpg", "jpeg", "png", "webp"}
 STAGES = ["Normal", "Stage 1 (Mild)", "Stage 2 (Moderate)", "Stage 3 (Severe)"]
 
 
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+USE_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,) + (
+    (pg_dbapi.IntegrityError,) if pg_dbapi is not None else ()
+)
+
+
+class _CursorWrapper:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def _to_dict(self, row):
+        if row is None:
+            return None
+        if isinstance(row, sqlite3.Row):
+            return dict(row)
+        cols = [col[0] for col in self._cursor.description]
+        return dict(zip(cols, row))
+
+    def fetchone(self):
+        return self._to_dict(self._cursor.fetchone())
+
+    def fetchall(self):
+        return [self._to_dict(r) for r in self._cursor.fetchall()]
+
+
+class _DBConnection:
+    def __init__(self, conn, is_postgres=False):
+        self._conn = conn
+        self._is_postgres = is_postgres
+
+    def execute(self, sql, params=()):
+        if self._is_postgres:
+            sql = sql.replace("?", "%s")
+        cur = self._conn.cursor()
+        cur.execute(sql, params)
+        return _CursorWrapper(cur)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+
+def _open_postgres():
+    if pg_dbapi is None:
+        raise RuntimeError("pg8000 is required when DATABASE_URL is configured.")
+    parsed = urllib.parse.urlparse(DATABASE_URL)
+    query = urllib.parse.parse_qs(parsed.query)
+    host = parsed.hostname or "localhost"
+    sslmode = (query.get("sslmode") or [""])[0].lower()
+    use_ssl = sslmode in {"require", "verify-ca", "verify-full"} or (
+        sslmode != "disable" and host not in {"localhost", "127.0.0.1"}
+    )
+    ssl_ctx = ssl.create_default_context() if use_ssl else None
+    return pg_dbapi.connect(
+        user=urllib.parse.unquote(parsed.username or ""),
+        password=urllib.parse.unquote(parsed.password or ""),
+        host=host,
+        port=parsed.port or 5432,
+        database=parsed.path.lstrip("/"),
+        ssl_context=ssl_ctx,
+        timeout=10,
+    )
+
+
+@contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    if USE_POSTGRES:
+        raw_conn = _open_postgres()
+        conn = _DBConnection(raw_conn, is_postgres=True)
+    else:
+        raw_conn = sqlite3.connect(DB_PATH, timeout=10)
+        raw_conn.row_factory = sqlite3.Row
+        conn = _DBConnection(raw_conn, is_postgres=False)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
+    id_col = "SERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
     with db() as conn:
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_col},
                 role TEXT NOT NULL CHECK(role IN ('patient', 'doctor')),
                 full_name TEXT NOT NULL,
                 email TEXT NOT NULL UNIQUE,
@@ -155,7 +247,7 @@ def send_otp_email(email, otp, purpose="verification"):
     msg["To"] = email
     msg.set_content(body)
     try:
-        with smtplib.SMTP(host, port, timeout=5) as smtp:
+        with smtplib.SMTP(host, port, timeout=4) as smtp:
             smtp.starttls()
             smtp.login(sender, password)
             smtp.send_message(msg)
@@ -233,7 +325,7 @@ def signup():
                     now,
                 ),
             )
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERRORS:
         return jsonify({"error": "An account with this email already exists."}), 409
 
     return jsonify({
@@ -313,10 +405,16 @@ def login():
         return jsonify({"error": "Role, email, and password are required."}), 400
 
     with db() as conn:
-        user = conn.execute("SELECT * FROM users WHERE email = ? AND role = ?", (email, role)).fetchone()
+        user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
 
     if not user or not check_password_hash(user["password_hash"], password):
-        return jsonify({"error": "Invalid email, role, or password."}), 401
+        return jsonify({"error": "Invalid email or password."}), 401
+
+    if user["role"] != role:
+        expected = user["role"].capitalize()
+        return jsonify({
+            "error": f"This email is registered as a {expected}. Please switch to the {expected} tab to sign in."
+        }), 401
 
     if not user["is_verified"]:
         return jsonify({
@@ -429,7 +527,12 @@ def doctor_dashboard():
 
 @app.route("/api/health")
 def health():
-    return jsonify({"status": "ok", "service": "Pneumo AI", "version": "1.0.0"})
+    return jsonify({
+        "status": "ok",
+        "service": "Pneumo AI",
+        "version": "1.0.0",
+        "storage": "postgres" if USE_POSTGRES else "sqlite",
+    })
 
 
 def gemini_chat_reply(message, history=None, analysis=None):
@@ -827,7 +930,6 @@ def analyze():
         mean, std = image_stats(image_bytes)
     except Exception as e:
         return jsonify({"error": f"Image processing failed: {e}"}), 422
-    time.sleep(0.6)
     probs = simulate_cnn(mean, std)
     idx = probs.index(max(probs))
     conf = probs[idx] * 100
@@ -852,10 +954,14 @@ def analyze():
     })
 
 
+@app.errorhandler(404)
+@app.errorhandler(405)
 @app.errorhandler(500)
-def handle_internal_error(err):
+def handle_http_or_internal_error(err):
+    code = getattr(err, "code", 500) or 500
     if request.method == "POST" or request.path.startswith("/api/"):
-        return jsonify({"error": "Internal server error. Please try again."}), 500
+        msg = "Internal server error. Please try again." if code >= 500 else getattr(err, "description", "Request error.")
+        return jsonify({"error": msg}), code
     return err
 
 
