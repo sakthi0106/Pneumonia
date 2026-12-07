@@ -220,6 +220,56 @@ def otp_valid(row, code):
     return row["otp_code"] == code and datetime.utcnow() <= expires
 
 
+def _send_email_via_https(to_email, subject, body, sender):
+    """Send OTP email over HTTPS (works on Render free tier where SMTP is blocked)."""
+    resend_key = os.environ.get("RESEND_API_KEY", "").strip()
+    if resend_key:
+        from_addr = os.environ.get("RESEND_FROM") or sender or "Pneumo AI <onboarding@resend.dev>"
+        payload = json.dumps({
+            "from": from_addr,
+            "to": [to_email],
+            "subject": subject,
+            "text": body,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {resend_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if 200 <= resp.status < 300:
+                return True, ""
+        return False, "Resend API request failed."
+
+    brevo_key = os.environ.get("BREVO_API_KEY", "").strip()
+    if brevo_key and sender:
+        payload = json.dumps({
+            "sender": {"name": "Pneumo AI", "email": sender},
+            "to": [{"email": to_email}],
+            "subject": subject,
+            "textContent": body,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.brevo.com/v3/smtp/email",
+            data=payload,
+            headers={
+                "api-key": brevo_key,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if 200 <= resp.status < 300:
+                return True, ""
+        return False, "Brevo API request failed."
+
+    return None, ""
+
+
 def send_otp_email(email, otp, purpose="verification"):
     subject = "Pneumo AI verification code"
     body = (
@@ -233,6 +283,15 @@ def send_otp_email(email, otp, purpose="verification"):
     if password:
         password = password.replace(" ", "").strip()
     port = int(os.environ.get("SMTP_PORT", "587"))
+
+    try:
+        https_sent, https_err = _send_email_via_https(email, subject, body, sender)
+        if https_sent is True:
+            return True, ""
+        if https_sent is False:
+            print(f"HTTPS email API error for {email}: {https_err}")
+    except Exception as e:
+        print(f"HTTPS email API failed for {email}: {e}")
 
     if not host or not sender or not password:
         print("=" * 55)
